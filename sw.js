@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kawaii-stamp-card-v4';
+const CACHE_NAME = 'kawaii-stamp-card-v5';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -31,16 +31,18 @@ self.addEventListener('fetch', (event) => {
   // Don't interfere with Firebase or cross-origin dynamic requests
   if (url.origin !== self.location.origin) return;
 
-  // Network-first for HTML/navigation so updates arrive promptly; fallback to cache offline
-  if (req.mode === 'navigate' || url.pathname.endsWith('.html')) {
+  // Network-first for HTML/navigation and config so updates arrive promptly; fallback to cache offline
+  if (req.mode === 'navigate' || url.pathname.endsWith('.html') || url.pathname.endsWith('firebase-config.js')) {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', copy)).catch(() => {});
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+          }
           return res;
         })
-        .catch(() => caches.match('./index.html'))
+        .catch(() => caches.match(req).then((c) => c || caches.match('./index.html')))
     );
     return;
   }
