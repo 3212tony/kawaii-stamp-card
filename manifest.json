@@ -1,0 +1,31 @@
+{
+  "name": "專屬可愛娃娃集點卡",
+  "short_name": "可愛集點卡",
+  "description": "專屬可愛娃娃集點卡 — 完整全身娃娃、豪華小衣櫃換裝、驚喜刮刮樂、幸運小轉盤與甜蜜兌換券。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#FFF7ED",
+  "theme_color": "#FFF7ED",
+  "lang": "zh-Hant",
+  "icons": [
+    {
+      "src": "./icons/icon-180.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
