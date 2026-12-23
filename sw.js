@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kawaii-stamp-card-v5';
+const CACHE_NAME = 'kawaii-stamp-card-v6';
 const CORE_ASSETS = [
   './',
   './index.html',

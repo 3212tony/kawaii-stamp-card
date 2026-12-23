@@ -888,7 +888,7 @@
         state.fb = { db, appId, doc: fsM.doc, getDoc: fsM.getDoc, setDoc: fsM.setDoc, onSnapshot: fsM.onSnapshot };
         state.cloudReady = true; state.cloudModeText = '雲端即時同步中'; return true;
       })();
-      try { return await Promise.race([init, new Promise(r => setTimeout(() => r(false), 6000))]); } catch { return false; }
+      try { return await Promise.race([init, new Promise(r => setTimeout(() => r(false), 12000))]); } catch { return false; }
     }
 
     const getLocalCardsMap = () => safeStorage.get(STORAGE_KEYS.LOCAL_CARDS, {}) || {};
@@ -2803,12 +2803,16 @@
           const alreadyBound = state.binding?.cardId === rawCard;
           const localKnown = Boolean(getLocalCardsMap()[rawCard]);
           if (alreadyBound || localKnown) {
-            let ex = await fetchCardById(rawCard);
+            const fetchedEx = await fetchCardById(rawCard, true);
+            let ex = fetchedEx.card;
             if (!ex && initCfg) {
               ex = normalizeCard({ cardId: rawCard, secretSalt: initCfg.s, title: initCfg.t, holderName: initCfg.h, theme: initCfg.th, slotsPerCard: initCfg.sl, pin: initCfg.p, anniversaryTitle: initCfg.at, anniversaryDate: initCfg.ad, unlockAllCloset: Boolean(initCfg.ua), rewards: Array.isArray(initCfg.r) ? initCfg.r.map((x, i) => ({ id: `r_${i+1}`, emoji: x[0]||'🎁', title: x[1]||'禮物', cost: Number(x[2])||5, desc: x[3]||'' })) : undefined });
               saveLocalCard(ex);
             }
             if (ex) {
+              if (state.cloudReady && !fetchedEx.fromCloud) {
+                await persistCard(ex, { silent: true });
+              }
               state.card = ex;
               if (!alreadyBound) {
                 const isM = (state.binding?.managedCards || []).includes(ex.cardId);
@@ -2823,8 +2827,12 @@
         }
 
         if (state.binding?.cardId) {
-          const bc = await fetchCardById(state.binding.cardId);
+          const fetchedBc = await fetchCardById(state.binding.cardId, true);
+          const bc = fetchedBc.card;
           if (bc) {
+            if (state.cloudReady && !fetchedBc.fromCloud) {
+              await persistCard(bc, { silent: true });
+            }
             state.card = bc;
             syncUrlCardHash(bc.cardId, bc);
             subscribeToCard(bc.cardId); return openMainScreen();
