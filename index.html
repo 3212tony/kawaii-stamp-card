@@ -2776,6 +2776,26 @@
         await loadCloudBindingIfMissing();
 
         const hp = new URLSearchParams(location.hash.replace(/^#/, '')), qp = new URLSearchParams(location.search.replace(/^\?/, ''));
+        const rawRestore = (hp.get('restore') || qp.get('restore') || '').replace(/[\u200B-\u200D\uFEFF\s]/g, '');
+        if (rawRestore.startsWith('BK3_')) {
+          try {
+            const parsed = normalizeCard(JSON.parse(b64UrlToUtf8(rawRestore.slice(4))));
+            const existing = getLocalCardsMap()[parsed.cardId];
+            const useCard = existing && (existing.updatedAt || 0) > (parsed.updatedAt || 0) ? normalizeCard(existing) : parsed;
+            if (!existing || useCard === parsed) {
+              await persistCard(parsed, { silent: true });
+            }
+            const isM = (state.binding?.managedCards || []).includes(useCard.cardId);
+            state.card = useCard;
+            await saveDeviceBinding({ cardId: useCard.cardId, role: isM ? 'creator' : 'holder', managedCards: state.binding?.managedCards || [] });
+            subscribeToCard(useCard.cardId);
+            openMainScreen();
+            showToast(useCard === parsed ? '🎉 已自動還原完整進度！' : '✨ 本機已有更新進度，已為你開啟卡片！', 'success');
+            return;
+          } catch {
+            showToast('還原連結不完整，請確認連結是否被截斷喔！', 'error');
+          }
+        }
         const rawCard = (hp.get('card') || qp.get('card') || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
         let initCfg = null; try { const ri = hp.get('init') || qp.get('init'); if (ri) initCfg = JSON.parse(b64UrlToUtf8(ri)); } catch {}
 
@@ -2815,7 +2835,7 @@
     }
 
     window.addEventListener('hashchange', () => {
-      if (location.hash.includes('card=')) bootstrapApp();
+      if (location.hash.includes('card=') || location.hash.includes('restore=')) bootstrapApp();
     });
     if ('serviceWorker' in navigator && getValidLiveBaseUrl()) {
       window.addEventListener('load', () => {
