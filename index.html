@@ -519,6 +519,7 @@
     // IndexedDB 持久備援（防止 iOS Safari / WebView 滑掉重開時清掉 localStorage）
     const idbStore = (() => {
       let dbPromise = null;
+      let writeQueue = Promise.resolve();
       const open = () => {
         if (dbPromise) return dbPromise;
         dbPromise = new Promise((resolve) => {
@@ -544,20 +545,34 @@
             } catch { resolve(null); }
           });
         },
-        async set(key, val) {
-          const db = await open(); if (!db) return;
-          return new Promise((resolve) => {
-            try {
-              const tx = db.transaction('kv', 'readwrite');
-              if (val === null) tx.objectStore('kv').delete(key);
-              else tx.objectStore('kv').put(val, key);
-              tx.oncomplete = () => resolve();
-              tx.onerror = () => resolve();
-            } catch { resolve(); }
-          });
+        set(key, val) {
+          const snapshot = val === null ? null : cloneObj(val);
+          const task = async () => {
+            const db = await open(); if (!db) return;
+            return new Promise((resolve) => {
+              try {
+                const tx = db.transaction('kv', 'readwrite');
+                if (snapshot === null) tx.objectStore('kv').delete(key);
+                else tx.objectStore('kv').put(snapshot, key);
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => resolve();
+              } catch { resolve(); }
+            });
+          };
+          writeQueue = writeQueue.then(task, task);
+          return writeQueue;
         }
       };
     })();
+
+    async function requestPersistentStorageIfPWA() {
+      try {
+        if (isStandalonePWA() && navigator.storage && typeof navigator.storage.persist === 'function') {
+          const persisted = typeof navigator.storage.persisted === 'function' ? await navigator.storage.persisted() : false;
+          if (!persisted) await navigator.storage.persist();
+        }
+      } catch {}
+    }
 
     async function hydrateStorageFromIDB() {
       try {
@@ -632,6 +647,41 @@
       const b = new TextEncoder().encode(`${sec}::${msg}::KAWAII_V3`); let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
       b.forEach((x, i) => { h1 = Math.imul(h1 ^ x, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (x + ((i * 31) & 255)), 0x85ebca6b) >>> 0; });
       return ((h1 ^ (h2 >>> 13)) >>> 0).toString(36).toUpperCase().padStart(6, '0').slice(0, 6);
+    }
+    function timingSafeEqualStr(a, b) {
+      const sa = String(a ?? ''), sb = String(b ?? '');
+      let diff = sa.length ^ sb.length;
+      const len = Math.max(sa.length, sb.length);
+      for (let i = 0; i < len; i++) {
+        diff |= (sa.charCodeAt(i) || 0) ^ (sb.charCodeAt(i) || 0);
+      }
+      return diff === 0;
+    }
+    function computePinHash(pin, cardId, secretSalt) {
+      const p = String(pin ?? '').trim();
+      const cid = String(cardId ?? '').trim().toUpperCase();
+      const salt = String(secretSalt ?? '').trim();
+      return computeSig(p, `${cid}:${salt}:PIN_V4`);
+    }
+    function getOrComputePinHash(card) {
+      if (!card) return computePinHash('0000', '', '');
+      if (card.pinHash && typeof card.pinHash === 'string' && card.pinHash.trim()) {
+        return card.pinHash.trim().toUpperCase();
+      }
+      const legacyPin = /^\d{4}$/.test(String(card.pin || '')) ? String(card.pin) : '0000';
+      return computePinHash(legacyPin, card.cardId, card.secretSalt);
+    }
+    function verifyCardPin(card, inputPin) {
+      if (!card) return false;
+      const inp = String(inputPin ?? '').trim();
+      if (!/^\d{4}$/.test(inp)) return false;
+      if (card.pinHash && typeof card.pinHash === 'string' && card.pinHash.trim()) {
+        const expected = card.pinHash.trim().toUpperCase();
+        const actual = computePinHash(inp, card.cardId, card.secretSalt).toUpperCase();
+        return timingSafeEqualStr(actual, expected);
+      }
+      const legacyPin = /^\d{4}$/.test(String(card.pin || '')) ? String(card.pin) : '0000';
+      return timingSafeEqualStr(inp, legacyPin);
     }
     const generateSignedStampCode = (card, pts, note) => {
       const p = utf8ToBase32(JSON.stringify([randId(5), Math.max(1, Math.min(3, Number(pts) || 1)), String(note || '').trim().slice(0, 40)]));
@@ -892,7 +942,32 @@
     }
 
     const getLocalCardsMap = () => safeStorage.get(STORAGE_KEYS.LOCAL_CARDS, {}) || {};
-    const saveLocalCard = (c) => { const m = getLocalCardsMap(); m[c.cardId] = sanitizeForCloud(c); safeStorage.set(STORAGE_KEYS.LOCAL_CARDS, m); idbStore.set(STORAGE_KEYS.LOCAL_CARDS, m); };
+    let idbCardWriteChain = Promise.resolve();
+    function saveLocalCard(c) {
+      const clean = sanitizeForCloud(c);
+      const m = getLocalCardsMap();
+      m[clean.cardId] = clean;
+      safeStorage.set(STORAGE_KEYS.LOCAL_CARDS, m);
+      idbCardWriteChain = idbCardWriteChain
+        .then(() => idbStore.set(STORAGE_KEYS.LOCAL_CARDS, cloneObj(getLocalCardsMap())))
+        .catch(() => {});
+      return idbCardWriteChain;
+    }
+    function flushDurabilityState() {
+      try {
+        if (state.card?.cardId) {
+          const clean = sanitizeForCloud(state.card);
+          const m = getLocalCardsMap();
+          m[clean.cardId] = clean;
+          safeStorage.set(STORAGE_KEYS.LOCAL_CARDS, m);
+          idbStore.set(STORAGE_KEYS.LOCAL_CARDS, cloneObj(m));
+        }
+        if (state.binding?.cardId) {
+          safeStorage.set(STORAGE_KEYS.BINDING, state.binding);
+          idbStore.set(STORAGE_KEYS.BINDING, cloneObj(state.binding));
+        }
+      } catch {}
+    }
 
     async function loadCloudBindingIfMissing() {
       if (state.binding?.cardId) return state.binding;
@@ -937,13 +1012,22 @@
       syncNewAchievements(card, state.screen !== 'main');
       card.updatedAt = Date.now();
       const cleanCard = sanitizeForCloud(card);
+      if (cleanCard.pinHash && typeof cleanCard.pinHash === 'string' && cleanCard.pinHash.trim()) {
+        cleanCard.pinHash = cleanCard.pinHash.trim().toUpperCase();
+        delete cleanCard.pin;
+      } else {
+        cleanCard.pinHash = getOrComputePinHash(cleanCard);
+        delete cleanCard.pin;
+      }
       state.card = cleanCard;
-      saveLocalCard(cleanCard);
+      await saveLocalCard(cleanCard);
       if (state.cloudReady && state.user && !opts.localOnly) {
         try {
+          const cloudPayload = sanitizeForCloud(cloneObj(cleanCard));
+          if (cloudPayload.pinHash) delete cloudPayload.pin;
           await state.fb.setDoc(
             state.fb.doc(state.fb.db, 'artifacts', state.fb.appId, 'public', 'data', 'stamp_cards', cleanCard.cardId),
-            cleanCard
+            cloudPayload
           );
           return true;
         } catch (err) {
@@ -961,7 +1045,7 @@
           const snap = await state.fb.getDoc(state.fb.doc(state.fb.db, 'artifacts', state.fb.appId, 'public', 'data', 'stamp_cards', id));
           if (snap.exists()) {
             const d = normalizeCard(snap.data());
-            saveLocalCard(d);
+            await saveLocalCard(d);
             return withMeta ? { card: d, fromCloud: true } : d;
           }
         } catch {}
@@ -991,14 +1075,20 @@
     }
 
     function normalizeCard(raw) {
+      const cardId = String(raw.cardId || randId(6)).toUpperCase();
+      const secretSalt = String(raw.secretSalt || randId(8));
+      const rawPinHash = String(raw.pinHash || raw.ph || '').trim().toUpperCase();
+      const rawPin = raw.pin !== undefined && raw.pin !== null ? raw.pin : raw.p;
+      const legacyPin = /^\d{4}$/.test(String(rawPin || '')) ? String(rawPin) : '0000';
+      const pinHash = rawPinHash || computePinHash(legacyPin, cardId, secretSalt);
       return {
-        cardId: String(raw.cardId || randId(6)).toUpperCase(),
-        secretSalt: String(raw.secretSalt || randId(8)),
+        cardId,
+        secretSalt,
         title: String(raw.title || '專屬可愛集點卡'),
         holderName: String(raw.holderName || '親愛的你'),
         theme: THEMES[raw.theme] ? raw.theme : 'cat',
         slotsPerCard: VALID_SLOTS.includes(Number(raw.slotsPerCard)) ? Number(raw.slotsPerCard) : 10,
-        pin: /^\d{4}$/.test(String(raw.pin || '')) ? String(raw.pin) : '0000',
+        pinHash,
         allowSelfStamp: Boolean(raw.allowSelfStamp),
         unlockAllCloset: Boolean(raw.unlockAllCloset),
         showAnniversaryBar: raw.showAnniversaryBar !== false,
@@ -1051,7 +1141,7 @@
     function buildCompactCardPayload(card) {
       return utf8ToB64Url(JSON.stringify({
         id: card.cardId, s: card.secretSalt, t: card.title, h: card.holderName, th: card.theme,
-        sl: card.slotsPerCard, p: card.pin,
+        sl: card.slotsPerCard, ph: getOrComputePinHash(card),
         r: card.rewards.map(x => [x.emoji, x.title, x.cost, x.desc || '']),
         at: card.anniversaryTitle, ad: card.anniversaryDate, ua: card.unlockAllCloset ? 1 : 0
       }));
@@ -1544,7 +1634,7 @@
         if (bkMatch) {
           try {
             const parsed = normalizeCard(JSON.parse(b64UrlToUtf8(bkMatch[0].slice(4))));
-            saveLocalCard(parsed);
+            await saveLocalCard(parsed);
             return attemptBindByCode(parsed.cardId, null);
           } catch { playSound('error'); return showToast('BK3 備份碼格式不完整，請重新複製喔！', 'error'); }
         }
@@ -1603,7 +1693,7 @@
       let card = fetched.card;
       const fromCloud = fetched.fromCloud;
       if (!card && cfg) {
-        card = normalizeCard({ cardId: code, secretSalt: cfg.s, title: cfg.t, holderName: cfg.h, theme: cfg.th, slotsPerCard: cfg.sl, pin: cfg.p, anniversaryTitle: cfg.at, anniversaryDate: cfg.ad, unlockAllCloset: Boolean(cfg.ua), rewards: Array.isArray(cfg.r) ? cfg.r.map((x, i) => ({ id: `r_${i+1}`, emoji: x[0]||'🎁', title: x[1]||'禮物', cost: Number(x[2])||5, desc: x[3]||'' })) : undefined });
+        card = normalizeCard({ cardId: code, secretSalt: cfg.s, title: cfg.t, holderName: cfg.h, theme: cfg.th, slotsPerCard: cfg.sl, pinHash: cfg.ph, pin: cfg.p, anniversaryTitle: cfg.at, anniversaryDate: cfg.ad, unlockAllCloset: Boolean(cfg.ua), rewards: Array.isArray(cfg.r) ? cfg.r.map((x, i) => ({ id: `r_${i+1}`, emoji: x[0]||'🎁', title: x[1]||'禮物', cost: Number(x[2])||5, desc: x[3]||'' })) : undefined });
       }
       if (!card) {
         playSound('error');
@@ -1634,7 +1724,7 @@
         try {
           if (fromCloud) {
             state.card = card;
-            saveLocalCard(card);
+            await saveLocalCard(card);
           } else {
             await persistCard(card, { silent: true });
           }
@@ -2571,7 +2661,21 @@
     function openPinPrompt(title, onOk) {
       openModal(`<div class="text-center"><div class="text-3xl mb-1.5">🔐</div><h3 class="text-base font-black mb-1">${escapeHtml(title)}</h3><p class="text-[11px] opacity-70 mb-3">請輸入 4 位數管理 PIN 碼（預設 0000）</p><input id="pIn" type="password" inputmode="numeric" maxlength="4" placeholder="••••" class="input-kawaii w-44 mx-auto block text-center py-2.5 text-xl font-black tracking-[0.5em]"/><div class="flex gap-2 mt-4"><button id="pC" class="btn-kawaii-soft flex-1 py-2.5 rounded-2xl text-xs font-black">取消</button><button id="pO" class="btn-kawaii flex-1 py-2.5 rounded-2xl text-xs font-black">解鎖</button></div></div>`, box => {
         const inp = box.querySelector('#pIn'); setTimeout(() => inp.focus(), 60);
-        const go = () => { if (inp.value.trim() === state.card.pin) { playSound('tap'); closeModal(); onOk(); } else { playSound('error'); showToast('PIN 碼不正確喔！', 'error'); inp.value = ''; } };
+        const go = () => {
+          const entered = inp.value.trim();
+          if (verifyCardPin(state.card, entered)) {
+            if (!state.card.pinHash) {
+              const upgraded = cloneObj(state.card);
+              upgraded.pinHash = computePinHash(entered, upgraded.cardId, upgraded.secretSalt);
+              delete upgraded.pin;
+              state.card = upgraded;
+              persistCard(upgraded, { silent: true }).catch(() => {});
+            }
+            playSound('tap'); closeModal(); onOk();
+          } else {
+            playSound('error'); showToast('PIN 碼不正確喔！', 'error'); inp.value = '';
+          }
+        };
         box.querySelector('#pC').onclick = closeModal; box.querySelector('#pO').onclick = go; inp.onkeydown = e => { if (e.key === 'Enter') go(); };
       });
     }
@@ -2658,7 +2762,7 @@
             </div>
             <div class="grid grid-cols-2 gap-2">
               <select id="sSl" class="input-kawaii px-2.5 py-2 font-bold">${VALID_SLOTS.map(n=>`<option value="${n}" ${card.slotsPerCard===n?'selected':''}>${n} 格滿卡</option>`).join('')}</select>
-              <input id="sPin" type="tel" maxlength="4" value="${escapeHtml(card.pin)}" placeholder="PIN碼" class="input-kawaii px-3 py-2 font-black tracking-widest"/>
+              <input id="sPin" type="tel" inputmode="numeric" maxlength="4" value="" placeholder="留空維持原 PIN（改密填4碼）" class="input-kawaii px-3 py-2 font-black tracking-widest"/>
             </div>
             <label class="flex items-center justify-between p-2.5 rounded-2xl" style="background:var(--bg-soft);"><span class="font-bold">允許對方自助點空格蓋章</span><input id="sSelf" type="checkbox" ${card.allowSelfStamp?'checked':''} class="w-5 h-5 accent-amber-500"/></label>
             <label class="flex items-center justify-between p-2.5 rounded-2xl" style="background:var(--bg-soft);"><span class="font-bold">在首頁顯示「紀念日倒數條」</span><input id="sAnn" type="checkbox" ${card.showAnniversaryBar?'checked':''} class="w-5 h-5 accent-amber-500"/></label>
@@ -2739,11 +2843,14 @@
         }
         if (tab === 'settings') {
           box.querySelector('#sSave').onclick = async () => {
-            const pin = box.querySelector('#sPin').value.trim(); if (!/^\d{4}$/.test(pin)) return showToast('PIN 碼須為 4 位數字！', 'error');
+            const pin = box.querySelector('#sPin').value.trim();
+            if (pin && !/^\d{4}$/.test(pin)) return showToast('新 PIN 碼須為 4 位數字！', 'error');
             const f = cloneObj(state.card);
             f.title = box.querySelector('#sT').value.trim() || f.title; f.holderName = box.querySelector('#sH').value.trim() || f.holderName;
             f.theme = box.querySelector('#sTh').value; f.slotsPerCard = Number(box.querySelector('#sSl').value) || f.slotsPerCard;
-            f.pin = pin; f.allowSelfStamp = box.querySelector('#sSelf').checked; f.showAnniversaryBar = box.querySelector('#sAnn').checked;
+            f.pinHash = pin ? computePinHash(pin, f.cardId, f.secretSalt) : getOrComputePinHash(f);
+            delete f.pin;
+            f.allowSelfStamp = box.querySelector('#sSelf').checked; f.showAnniversaryBar = box.querySelector('#sAnn').checked;
             await persistCard(f); applyTheme(f.theme); renderMainApp(); closeModal(); showToast('💾 設定已儲存！', 'success');
           };
           box.querySelector('#sExp').onclick = () => copyText('BK3_' + utf8ToB64Url(JSON.stringify(state.card)), '已複製完整備份碼！');
@@ -2772,6 +2879,7 @@
         if (!swipeInited) { initSwipe(); swipeInited = true; }
         applyTheme('cat');
         await hydrateStorageFromIDB();
+        requestPersistentStorageIfPWA();
         if (!state.cloudReady) await initCloudEngine();
         await loadCloudBindingIfMissing();
 
@@ -2806,8 +2914,8 @@
             const fetchedEx = await fetchCardById(rawCard, true);
             let ex = fetchedEx.card;
             if (!ex && initCfg) {
-              ex = normalizeCard({ cardId: rawCard, secretSalt: initCfg.s, title: initCfg.t, holderName: initCfg.h, theme: initCfg.th, slotsPerCard: initCfg.sl, pin: initCfg.p, anniversaryTitle: initCfg.at, anniversaryDate: initCfg.ad, unlockAllCloset: Boolean(initCfg.ua), rewards: Array.isArray(initCfg.r) ? initCfg.r.map((x, i) => ({ id: `r_${i+1}`, emoji: x[0]||'🎁', title: x[1]||'禮物', cost: Number(x[2])||5, desc: x[3]||'' })) : undefined });
-              saveLocalCard(ex);
+              ex = normalizeCard({ cardId: rawCard, secretSalt: initCfg.s, title: initCfg.t, holderName: initCfg.h, theme: initCfg.th, slotsPerCard: initCfg.sl, pinHash: initCfg.ph, pin: initCfg.p, anniversaryTitle: initCfg.at, anniversaryDate: initCfg.ad, unlockAllCloset: Boolean(initCfg.ua), rewards: Array.isArray(initCfg.r) ? initCfg.r.map((x, i) => ({ id: `r_${i+1}`, emoji: x[0]||'🎁', title: x[1]||'禮物', cost: Number(x[2])||5, desc: x[3]||'' })) : undefined });
+              await saveLocalCard(ex);
             }
             if (ex) {
               if (state.cloudReady && !fetchedEx.fromCloud) {
@@ -2838,16 +2946,71 @@
             subscribeToCard(bc.cardId); return openMainScreen();
           }
         }
+        // Cold-start recovery: if BINDING was wiped but LOCAL_CARDS survived in IDB, auto-recover the newest card
+        const allLocalCards = Object.values(getLocalCardsMap()).filter(c => c && c.cardId);
+        if (allLocalCards.length > 0) {
+          allLocalCards.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+          const recovered = normalizeCard(allLocalCards[0]);
+          state.card = recovered;
+          await saveLocalCard(recovered);
+          await saveDeviceBinding({ cardId: recovered.cardId, role: 'holder', managedCards: [] });
+          subscribeToCard(recovered.cardId);
+          openMainScreen();
+          showToast('✨ 已自動為你恢復最近的集點卡！', 'success');
+          return;
+        }
         renderWelcomeScreen();
       } catch { renderWelcomeScreen(); }
     }
 
+    let swReg = null;
+    let swUpdateToastShown = false;
+    function showSwUpdatePill() {
+      if (swUpdateToastShown || document.getElementById('swUpdatePill')) return;
+      swUpdateToastShown = true;
+      const pill = document.createElement('div');
+      pill.id = 'swUpdatePill';
+      pill.className = 'fixed left-1/2 -translate-x-1/2 z-[110] w-[92%] max-w-sm flex items-center gap-2 px-3.5 py-2.5 rounded-full shadow-xl border-2 text-xs font-black';
+      pill.style.cssText = 'bottom:max(5.5rem,calc(env(safe-area-inset-bottom) + 5rem));background:var(--bg-card);border-color:var(--accent);color:var(--text-main);';
+      pill.innerHTML = `<button type="button" id="swReloadBtn" class="flex-1 text-left leading-snug">✨ 集點卡已更新新版，點此刷新（點數已保存）</button><button type="button" id="swDismissBtn" class="px-2 py-1 rounded-full text-[11px] opacity-60 shrink-0" aria-label="關閉更新提醒">✕</button>`;
+      document.body.appendChild(pill);
+      pill.querySelector('#swReloadBtn').onclick = () => {
+        flushDurabilityState();
+        window.location.reload();
+      };
+      pill.querySelector('#swDismissBtn').onclick = () => pill.remove();
+    }
+
+    window.addEventListener('pagehide', flushDurabilityState);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushDurabilityState();
+      } else if (document.visibilityState === 'visible') {
+        swReg?.update?.().catch(() => {});
+      }
+    });
+    window.addEventListener('pageshow', () => {
+      swReg?.update?.().catch(() => {});
+    });
     window.addEventListener('hashchange', () => {
       if (location.hash.includes('card=') || location.hash.includes('restore=')) bootstrapApp();
     });
     if ('serviceWorker' in navigator && getValidLiveBaseUrl()) {
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (hadController) showSwUpdatePill();
+      });
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js').catch(() => {});
+        navigator.serviceWorker.register('./sw.js').then((reg) => {
+          swReg = reg;
+          reg.addEventListener('updatefound', () => {
+            const newWorker = reg.installing;
+            if (!newWorker) return;
+            newWorker.addEventListener('statechange', () => {
+              if (newWorker.state === 'activated' && hadController) showSwUpdatePill();
+            });
+          });
+        }).catch(() => {});
       });
     }
     if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', () => bootstrapApp());

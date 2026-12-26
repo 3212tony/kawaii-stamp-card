@@ -1,0 +1,186 @@
+rules_version = '2';
+
+// Shared Firestore Security Rules for Firebase project: project-27132180100845041
+// Covers BOTH apps in this project:
+//   - couple-shift-calendar (appId = 'couple-shift-calendar')
+//   - kawaii-stamp-card     (appId = 'default-app-id')
+//
+// IMPORTANT:
+// - Keep this file identical in both repos so deploying from either repo never
+//   overwrites or breaks the other app.
+// - Deployment is MANUAL (not auto-executed): see SECURITY_CHECKLIST.md.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAllowedAppId(appId) {
+      return appId == 'couple-shift-calendar' || appId == 'default-app-id';
+    }
+
+    function isValidPairCode(pairCode) {
+      return pairCode.matches('^[A-Z0-9]{6,12}$');
+    }
+
+    function isValidCardId(cardId) {
+      return cardId.matches('^[A-Z0-9]{4,16}$');
+    }
+
+    function isValidBindingDocId(docId) {
+      return docId.matches('^[A-Za-z0-9_-]{1,32}$');
+    }
+
+    function optStr(d, field, maxLen) {
+      return !(field in d) || d[field] == null || (d[field] is string && d[field].size() <= maxLen);
+    }
+
+    function optNum(d, field) {
+      return !(field in d) || d[field] == null || d[field] is number;
+    }
+
+    function optBool(d, field) {
+      return !(field in d) || d[field] is bool;
+    }
+
+    function optList(d, field, maxLen) {
+      return !(field in d) || (d[field] is list && d[field].size() <= maxLen);
+    }
+
+    // couple-shift-calendar room document validation
+    // Current top-level keys (6): pairCode, updatedAt, updatedBy, updatedByRole, rev, state
+    // (Allows headroom up to 40 keys for sync metadata like fieldMeta.)
+    function isValidCoupleRoom(d, pairCode, isCreate) {
+      return d.keys().size() <= 40
+        && (isCreate
+          ? ('pairCode' in d && d.pairCode is string && d.pairCode == pairCode && 'state' in d && d.state is map)
+          : ((!('pairCode' in d) || (d.pairCode is string && d.pairCode == pairCode))
+            && (!('state' in d) || d.state is map)))
+        && (!('state' in d) || d.state.keys().size() <= 40)
+        && (!('fieldMeta' in d) || (d.fieldMeta is map && d.fieldMeta.keys().size() <= 2000))
+        && optNum(d, 'updatedAt')
+        && optNum(d, 'rev')
+        && optStr(d, 'updatedBy', 128)
+        && optStr(d, 'updatedByRole', 16);
+    }
+
+    // kawaii-stamp-card document validation
+    // NOTE: Current normalizeCard() writes 46 top-level fields, so the key cap here
+    // is <= 60 (NOT <= 40) to prevent breaking live writes while still blocking bloat.
+    function isValidStampCard(d, cardId, isCreate) {
+      return d.keys().size() <= 60
+        && (isCreate
+          ? ('cardId' in d && d.cardId is string && d.cardId == cardId)
+          : (!('cardId' in d) || (d.cardId is string && d.cardId == cardId)))
+        && optStr(d, 'secretSalt', 64)
+        && optStr(d, 'title', 120)
+        && optStr(d, 'holderName', 120)
+        && optStr(d, 'theme', 40)
+        && optStr(d, 'currentMood', 40)
+        && optStr(d, 'pinHash', 128)
+        && (!('pin' in d) || d.pin == null || (d.pin is string && d.pin.matches('^[0-9]{4}$')))
+        && optBool(d, 'allowSelfStamp')
+        && optBool(d, 'unlockAllCloset')
+        && optBool(d, 'showAnniversaryBar')
+        && optNum(d, 'slotsPerCard')
+        && optNum(d, 'cardNumber')
+        && optNum(d, 'availablePoints')
+        && optNum(d, 'totalEarned')
+        && optNum(d, 'dollAffinity')
+        && optNum(d, 'todayPetCount')
+        && optNum(d, 'todayFeedCount')
+        && optNum(d, 'checkInStreak')
+        && optNum(d, 'createdAt')
+        && optNum(d, 'updatedAt')
+        && optStr(d, 'albumHeaderTitle', 120)
+        && optStr(d, 'albumHeaderNote', 1000)
+        && optStr(d, 'lastScratchDate', 32)
+        && optStr(d, 'lastScratchPrize', 300)
+        && optStr(d, 'lastPetDate', 32)
+        && optStr(d, 'lastFeedDate', 32)
+        && optStr(d, 'lastFortuneDate', 32)
+        && optStr(d, 'lastFortuneText', 500)
+        && optStr(d, 'lastCheckInDate', 32)
+        && optStr(d, 'anniversaryTitle', 64)
+        && optStr(d, 'anniversaryDate', 32)
+        && optList(d, 'currentStamps', 200)
+        && optList(d, 'completedCards', 500)
+        && optList(d, 'rewards', 100)
+        && optList(d, 'vouchers', 500)
+        && optList(d, 'wishes', 200)
+        && optList(d, 'equippedAccessories', 50)
+        && optList(d, 'customAccessories', 100)
+        && optList(d, 'savedOutfits', 20)
+        && optList(d, 'customQuotes', 200)
+        && optList(d, 'scratchPrizes', 100)
+        && optList(d, 'customMemories', 500)
+        && optList(d, 'unlockedAchievements', 200)
+        && optList(d, 'capsuleNotes', 500)
+        && optList(d, 'wheelOptions', 100)
+        && optList(d, 'usedCodes', 2000);
+    }
+
+    // Per-user device binding validation (strictly scoped to request.auth.uid == uid)
+    function isValidDeviceBinding(d) {
+      return d.keys().size() <= 16
+        && optStr(d, 'pairCode', 12)
+        && optStr(d, 'myRole', 16)
+        && optStr(d, 'boundCardId', 16)
+        && optStr(d, 'role', 24)
+        && optList(d, 'managedCards', 50)
+        && optNum(d, 'updatedAt');
+    }
+
+    // App 1: couple-shift-calendar shared couple rooms
+    // - Collection listing/enumeration is explicitly forbidden (allow list: if false)
+    // - Exact get/create/update allowed only for authenticated clients with valid pairCode
+    match /artifacts/couple-shift-calendar/public/data/couple_rooms/{pairCode} {
+      allow get: if isSignedIn() && isValidPairCode(pairCode);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidPairCode(pairCode)
+        && isValidCoupleRoom(request.resource.data, pairCode, true);
+      allow update: if isSignedIn()
+        && isValidPairCode(pairCode)
+        && isValidCoupleRoom(request.resource.data, pairCode, false);
+      allow delete: if false;
+    }
+
+    // App 2: kawaii-stamp-card shared stamp cards
+    // - Collection listing/enumeration is explicitly forbidden (allow list: if false)
+    // - Exact get/create/update allowed only for authenticated clients with valid cardId
+    match /artifacts/default-app-id/public/data/stamp_cards/{cardId} {
+      allow get: if isSignedIn() && isValidCardId(cardId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidCardId(cardId)
+        && isValidStampCard(request.resource.data, cardId, true);
+      allow update: if isSignedIn()
+        && isValidCardId(cardId)
+        && isValidStampCard(request.resource.data, cardId, false);
+      allow delete: if false;
+    }
+
+    // Per-user device bindings for both apps (strictly UID-isolated)
+    match /artifacts/{appId}/users/{uid}/device_binding/{docId} {
+      allow get: if isAllowedAppId(appId) && isOwner(uid) && isValidBindingDocId(docId);
+      allow list: if false;
+      allow create, update: if isAllowedAppId(appId)
+        && isOwner(uid)
+        && isValidBindingDocId(docId)
+        && isValidDeviceBinding(request.resource.data);
+      allow delete: if isAllowedAppId(appId) && isOwner(uid) && isValidBindingDocId(docId);
+    }
+
+    // Default deny-all fallback
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

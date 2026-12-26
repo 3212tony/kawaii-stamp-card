@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kawaii-stamp-card-v6';
+const CACHE_NAME = 'kawaii-stamp-card-v7';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -34,7 +34,7 @@ self.addEventListener('fetch', (event) => {
   // Network-first for HTML/navigation and config so updates arrive promptly; fallback to cache offline
   if (req.mode === 'navigate' || url.pathname.endsWith('.html') || url.pathname.endsWith('firebase-config.js')) {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'no-cache' })
         .then((res) => {
           if (res && res.ok) {
             const copy = res.clone();
